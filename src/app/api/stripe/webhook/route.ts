@@ -8,6 +8,30 @@ interface SubscriptionWithPeriod extends Stripe.Subscription {
   current_period_end?: number;
 }
 
+function getSubscriptionPeriodEnd(stripeSub: SubscriptionWithPeriod): number | undefined {
+  if (typeof stripeSub.current_period_end === "number") {
+    return stripeSub.current_period_end;
+  }
+  const firstItem = stripeSub.items?.data?.[0] as (Stripe.SubscriptionItem & { current_period_end?: number }) | undefined;
+  return typeof firstItem?.current_period_end === "number" ? firstItem.current_period_end : undefined;
+}
+
+function getInvoiceSubscriptionId(invoice: Stripe.Invoice): string | null {
+  const legacy = (invoice as Stripe.Invoice & { subscription?: string | { id: string } | null }).subscription;
+  if (legacy) {
+    return typeof legacy === "string" ? legacy : legacy.id;
+  }
+  const parentSub = (
+    invoice as Stripe.Invoice & {
+      parent?: { subscription_details?: { subscription?: string | { id: string } | null } | null } | null;
+    }
+  ).parent?.subscription_details?.subscription;
+  if (parentSub) {
+    return typeof parentSub === "string" ? parentSub : parentSub.id;
+  }
+  return null;
+}
+
 // POST /api/stripe/webhook
 // Stripe Webhook listener to automatically synchronize subscription statuses and renewals
 export async function POST(req: NextRequest) {
@@ -60,8 +84,9 @@ export async function POST(req: NextRequest) {
               ? parseFloat(metadata.finalPrice)
               : (stripeSub.items.data[0]?.price.unit_amount || 0) / 100;
 
-            const endDate = stripeSub.current_period_end
-              ? new Date(stripeSub.current_period_end * 1000)
+            const periodEnd = getSubscriptionPeriodEnd(stripeSub);
+            const endDate = periodEnd
+              ? new Date(periodEnd * 1000)
               : new Date(Date.now() + (plan === "MONTHLY" ? 30 : 365) * 86400000);
 
             await syncCustomerSubscription({
@@ -87,13 +112,10 @@ export async function POST(req: NextRequest) {
       // 2. Invoice Payment Succeeded (Recurring subscription renewal)
       // ─────────────────────────────────────────────────────────────────────────
       case "invoice.payment_succeeded": {
-        const invoice = event.data.object as Stripe.Invoice & {
-          subscription?: string | { id: string } | null;
-        };
-        const subscriptionId = invoice.subscription;
+        const invoice = event.data.object as Stripe.Invoice;
+        const subIdStr = getInvoiceSubscriptionId(invoice);
 
-        if (subscriptionId) {
-          const subIdStr = typeof subscriptionId === "string" ? subscriptionId : subscriptionId.id;
+        if (subIdStr) {
           const stripeSub = (await stripe.subscriptions.retrieve(subIdStr)) as SubscriptionWithPeriod;
           const metadata = stripeSub.metadata || {};
 
@@ -110,9 +132,8 @@ export async function POST(req: NextRequest) {
           }
 
           if (customerId) {
-            const endDate = stripeSub.current_period_end
-              ? new Date(stripeSub.current_period_end * 1000)
-              : new Date();
+            const periodEnd = getSubscriptionPeriodEnd(stripeSub);
+            const endDate = periodEnd ? new Date(periodEnd * 1000) : undefined;
 
             await prisma.subscription.updateMany({
               where: {
@@ -120,13 +141,13 @@ export async function POST(req: NextRequest) {
               },
               data: {
                 status: "ACTIVE",
-                endDate,
+                ...(endDate ? { endDate } : {}),
                 paymentRef: subIdStr,
                 updatedAt: new Date(),
               },
             });
 
-            console.log(`✅ Subscription renewed for customer #${customerId} until ${endDate.toISOString()}`);
+            console.log(`✅ Subscription renewed for customer #${customerId} until ${endDate?.toISOString() ?? "unchanged"}`);
           }
         }
         break;
@@ -159,9 +180,8 @@ export async function POST(req: NextRequest) {
             status = "EXPIRED";
           }
 
-          const endDate = stripeSub.current_period_end
-            ? new Date(stripeSub.current_period_end * 1000)
-            : new Date();
+          const periodEnd = getSubscriptionPeriodEnd(stripeSub);
+          const endDate = periodEnd ? new Date(periodEnd * 1000) : undefined;
 
           await prisma.subscription.updateMany({
             where: {
@@ -169,7 +189,7 @@ export async function POST(req: NextRequest) {
             },
             data: {
               status,
-              endDate,
+              ...(endDate ? { endDate } : {}),
               updatedAt: new Date(),
             },
           });

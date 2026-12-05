@@ -18,7 +18,7 @@ export async function GET() {
     const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET || "";
 
     const isConfigured = Boolean(secretKey);
-    const isLiveMode = secretKey.startsWith("sk_live_");
+    const isLiveMode = secretKey.startsWith("sk_live_") || secretKey.startsWith("rk_live_");
 
     let balanceData: any = null;
     let connectionError: string | null = null;
