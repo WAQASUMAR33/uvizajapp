@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { stripe, getOrCreateStripeCustomer } from "@/lib/stripe";
+import { stripe, getOrCreateStripeCustomer, getOrCreateStripeProduct } from "@/lib/stripe";
+import Stripe from "stripe";
 
 // POST /api/stripe/payment-intent
-// Prepares Stripe Subscription & PaymentSheet credentials for native mobile apps (Flutter, React Native, iOS, Android)
+// Creates a real recurring Stripe Subscription & PaymentSheet credentials for native mobile apps (iOS / Android)
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json().catch(() => ({}));
@@ -70,12 +71,22 @@ export async function POST(req: NextRequest) {
     const finalPrice = Math.max(0.5, parseFloat((price - discountAmount).toFixed(2)));
     const unitAmountCents = Math.round(finalPrice * 100);
 
-    // Get or create Stripe customer
-    const stripeCustomer = await getOrCreateStripeCustomer({
-      customerId: customer.id,
-      email: customer.email,
-      name: customer.fullname,
-    });
+    // Get or create Stripe customer & reusable Stripe product
+    const packageKey = subscriptionPackageId
+      ? `pkg_${subscriptionPackageId}_${plan.toLowerCase()}`
+      : `default_${plan.toLowerCase()}`;
+
+    const [stripeCustomer, stripeProduct] = await Promise.all([
+      getOrCreateStripeCustomer({
+        customerId: customer.id,
+        email: customer.email,
+        name: customer.fullname,
+      }),
+      getOrCreateStripeProduct({
+        packageKey,
+        name: packageName,
+      }),
+    ]);
 
     // Create an ephemeral key for the mobile PaymentSheet
     const ephemeralKey = await stripe.ephemeralKeys.create(
@@ -83,14 +94,26 @@ export async function POST(req: NextRequest) {
       { apiVersion: "2025-02-24.acacia" }
     );
 
-    // Create PaymentIntent for the mobile PaymentSheet with off_session setup for recurring renewals
-    const paymentIntent = await stripe.paymentIntents.create({
-      amount: unitAmountCents,
-      currency: "eur",
+    // Create a real recurring Stripe Subscription in default_incomplete state.
+    // Once the user confirms in PaymentSheet, Stripe activates the subscription,
+    // saves the payment method for automatic renewals, and fires invoice.payment_succeeded.
+    const subscription = await stripe.subscriptions.create({
       customer: stripeCustomer.id,
-      setup_future_usage: "off_session",
-      automatic_payment_methods: {
-        enabled: true,
+      items: [
+        {
+          price_data: {
+            currency: "eur",
+            product: stripeProduct.id,
+            unit_amount: unitAmountCents,
+            recurring: {
+              interval: plan === "MONTHLY" ? "month" : "year",
+            },
+          },
+        },
+      ],
+      payment_behavior: "default_incomplete",
+      payment_settings: {
+        save_default_payment_method: "on_subscription",
       },
       metadata: {
         customerId: customer.id.toString(),
@@ -99,12 +122,39 @@ export async function POST(req: NextRequest) {
         promoCode: appliedCode,
         finalPrice: finalPrice.toString(),
       },
+      expand: ["latest_invoice.confirmation_secret"],
     });
 
+    const latestInvoice = subscription.latest_invoice as (Stripe.Invoice & {
+      payment_intent?: Stripe.PaymentIntent | string | null;
+    }) | null;
+
+    let clientSecret = latestInvoice?.confirmation_secret?.client_secret || null;
+    let paymentIntentId: string | null = null;
+
+    if (!clientSecret && latestInvoice?.payment_intent) {
+      if (typeof latestInvoice.payment_intent === "string") {
+        const pi = await stripe.paymentIntents.retrieve(latestInvoice.payment_intent);
+        clientSecret = pi.client_secret;
+        paymentIntentId = pi.id;
+      } else {
+        clientSecret = latestInvoice.payment_intent.client_secret;
+        paymentIntentId = latestInvoice.payment_intent.id;
+      }
+    }
+
+    if (!paymentIntentId && clientSecret && clientSecret.includes("_secret_")) {
+      paymentIntentId = clientSecret.split("_secret_")[0];
+    }
+
+    if (!clientSecret) {
+      throw new Error("Stripe did not return a confirmation client secret for the subscription invoice.");
+    }
+
     return NextResponse.json({
-      subscriptionId: paymentIntent.id,
-      paymentIntentId: paymentIntent.id,
-      clientSecret: paymentIntent.client_secret,
+      subscriptionId: subscription.id,
+      paymentIntentId: paymentIntentId || subscription.id,
+      clientSecret,
       ephemeralKey: ephemeralKey.secret,
       customer: stripeCustomer.id,
       publishableKey: process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY || "",
@@ -112,7 +162,7 @@ export async function POST(req: NextRequest) {
       currency: "EUR",
     });
   } catch (error: unknown) {
-    console.error("Error creating Stripe payment intent for mobile:", error);
+    console.error("Error creating Stripe subscription for mobile:", error);
     const message = error instanceof Error ? error.message : "Failed to initialize mobile payment";
     return NextResponse.json({ error: message }, { status: 500 });
   }

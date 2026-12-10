@@ -60,3 +60,34 @@ export async function getOrCreateStripeCustomer({
 
   return newCustomer;
 }
+
+/**
+ * Finds an existing Stripe Product by metadata.uzivajPackageKey or creates one.
+ * Keeps pricing 100% dynamic from the Admin Panel without manual Stripe Dashboard setup.
+ */
+export async function getOrCreateStripeProduct({
+  packageKey,
+  name,
+  description,
+}: {
+  packageKey: string;
+  name: string;
+  description?: string | null;
+}): Promise<Stripe.Product> {
+  const existing = await stripe.products.list({ active: true, limit: 100 });
+  const match = existing.data.find((p) => p.metadata?.uzivajPackageKey === packageKey);
+  if (match) {
+    if (match.name !== name) {
+      return await stripe.products.update(match.id, { name });
+    }
+    return match;
+  }
+
+  return await stripe.products.create({
+    name,
+    description: description || undefined,
+    metadata: {
+      uzivajPackageKey: packageKey,
+    },
+  });
+}

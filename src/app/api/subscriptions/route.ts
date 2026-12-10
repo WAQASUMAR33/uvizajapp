@@ -145,6 +145,7 @@ export async function POST(req: NextRequest) {
     const writeData = {
       plan,
       status:               "ACTIVE" as const,
+      startDate:            new Date(),
       endDate,
       price:                finalPrice,
       currency:             "EUR",

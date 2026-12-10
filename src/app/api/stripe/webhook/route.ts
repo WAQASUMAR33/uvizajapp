@@ -132,22 +132,31 @@ export async function POST(req: NextRequest) {
           }
 
           if (customerId) {
+            const plan = (metadata.plan as "MONTHLY" | "ANNUAL") || "ANNUAL";
+            const pkgId = metadata.subscriptionPackageId ? parseInt(metadata.subscriptionPackageId) : null;
+            const promoCode = metadata.promoCode || null;
+            const price = metadata.finalPrice
+              ? parseFloat(metadata.finalPrice)
+              : (stripeSub.items.data[0]?.price.unit_amount || 0) / 100;
             const periodEnd = getSubscriptionPeriodEnd(stripeSub);
-            const endDate = periodEnd ? new Date(periodEnd * 1000) : undefined;
+            const endDate = periodEnd
+              ? new Date(periodEnd * 1000)
+              : new Date(Date.now() + (plan === "MONTHLY" ? 30 : 365) * 86400000);
 
-            await prisma.subscription.updateMany({
-              where: {
-                OR: [{ customerId }, { paymentRef: subIdStr }],
-              },
-              data: {
-                status: "ACTIVE",
-                ...(endDate ? { endDate } : {}),
-                paymentRef: subIdStr,
-                updatedAt: new Date(),
-              },
+            await syncCustomerSubscription({
+              customerId,
+              plan,
+              subscriptionPackageId: pkgId,
+              promoCode,
+              price,
+              currency: invoice.currency?.toUpperCase() || "EUR",
+              paymentRef: subIdStr,
+              platform: "stripe",
+              endDate,
+              status: "ACTIVE",
             });
 
-            console.log(`✅ Subscription renewed for customer #${customerId} until ${endDate?.toISOString() ?? "unchanged"}`);
+            console.log(`✅ Subscription activated/renewed for customer #${customerId} until ${endDate.toISOString()}`);
           }
         }
         break;
